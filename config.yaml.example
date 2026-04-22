@@ -1,0 +1,8 @@
+skill_dir: ./skills
+memory_dir: ./memory
+llm_provider: anthropic
+llm_config:
+  api_key: sk-
+  base_url: https://exmaple.com
+  chat_model: MiniMax-M2.5
+  sys_prompt: ./AGENT_PROMPT.txt
