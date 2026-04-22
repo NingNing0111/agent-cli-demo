@@ -9,6 +9,7 @@ use rig::completion::Message;
 use rig::message::ToolResultContent;
 use rig::streaming::{StreamedAssistantContent, StreamedUserContent, StreamingPrompt};
 use std::io::{self, Write};
+use tokio::time::{Duration, sleep};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -143,6 +144,7 @@ where
         let mut tool_call_happened = false;
         let mut line_has_content = false;
         let mut in_thinking_line = false;
+        let mut saw_stream_text = false;
         while let Some(item) = stream.next().await {
             match item {
                 Ok(MultiTurnStreamItem::StreamAssistantItem(StreamedAssistantContent::Text(
@@ -155,6 +157,7 @@ where
                     print!("{}", text.text);
                     io::stdout().flush().ok();
                     line_has_content = true;
+                    saw_stream_text = true;
                 }
                 // Skip full reasoning blocks to avoid duplicated output with ReasoningDelta.
                 Ok(MultiTurnStreamItem::StreamAssistantItem(StreamedAssistantContent::Reasoning(_))) => {}
@@ -202,6 +205,14 @@ where
                     in_thinking_line = false;
                 }
                 Ok(MultiTurnStreamItem::FinalResponse(res)) => {
+                    if !saw_stream_text && !res.response().is_empty() {
+                        for ch in res.response().chars() {
+                            print!("{ch}");
+                            io::stdout().flush().ok();
+                            sleep(Duration::from_millis(8)).await;
+                        }
+                    }
+
                     if let Some(next_history) = res.history() {
                         history = next_history.to_vec();
                     } else if !res.response().is_empty() {
