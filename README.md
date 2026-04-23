@@ -110,6 +110,10 @@ cargo run
 
 ## 效果演示
 
+![](doc/images/1.png)
+
+![](doc/images/2.png)
+
 - [example_out.txt](example_out.txt)
 
 **问**：你记得我的名字吗？

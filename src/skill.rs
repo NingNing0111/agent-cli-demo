@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::config::{AbsolutePathBuf, AppConfig};
 
@@ -217,17 +217,26 @@ impl SkillDownloadHelper {
         std::fs::create_dir_all(&temp_root)?;
         let clone_dir = temp_root.join("repo");
 
-        let status = Command::new("git")
+        // 必须接管 stdio：继承 ratatui 的 stdout/stderr 会把 clone 进度刷进 TUI。
+        let output = Command::new("git")
             .arg("clone")
             .arg("--depth")
             .arg("1")
             .arg(source)
             .arg(&clone_dir)
-            .status()?;
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()?;
 
-        if !status.success() {
+        if !output.status.success() {
             let _ = std::fs::remove_dir_all(&temp_root);
-            anyhow::bail!("git clone failed: {}", source);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let msg = stderr.trim();
+            if msg.is_empty() {
+                anyhow::bail!("git clone failed: {source}");
+            }
+            anyhow::bail!("git clone failed: {source}\n{msg}");
         }
 
         let result = Self::install_from_local_path(&clone_dir, target_root, Some(&repo_name));

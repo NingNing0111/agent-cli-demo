@@ -1,26 +1,17 @@
 use agent_cli::config::{AppConfig, Config, LLMProvider};
 use agent_cli::skill::{SkillConfig, SkillDefine};
+use agent_cli::terminal::{
+    format_tool_result_content, draw_ui, CardType, ChatCard, TerminalGuard,
+};
 use agent_cli::tools;
 use anyhow::Context;
 use crossterm::event::{self, Event, KeyCode, KeyModifiers};
-use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
-};
-use crossterm::execute;
 use futures::StreamExt;
-use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout};
-use ratatui::style::{Color, Style};
-use ratatui::text::{Line, Text};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use rig::agent::MultiTurnStreamItem;
 use rig::client::CompletionClient;
 use rig::completion::Message;
-use rig::message::ToolResultContent;
 use rig::streaming::{StreamedAssistantContent, StreamedUserContent, StreamingPrompt};
 use std::collections::HashMap;
-use std::io;
-use tui_markdown::from_str as markdown_to_text;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -127,7 +118,7 @@ where
     let mut cards = vec![ChatCard::new(
         CardType::Text,
         "System",
-        "Agent CLI 已启动，按 Enter 发送，输入 /exit 退出。上下键或 j/k 可滚动会话区。",
+        "Agent CLI 已启动，按 Enter 发送，输入 /exit 退出。↑↓ 或 PgUp/PgDn 滚动会话区。",
     )];
     let mut input = String::new();
     let mut status = String::from("就绪");
@@ -171,11 +162,11 @@ where
                     KeyCode::Backspace => {
                         input.pop();
                     }
-                    KeyCode::Up | KeyCode::Char('k') => {
+                    KeyCode::Up => {
                         auto_follow = false;
                         scroll_offset = scroll_offset.saturating_sub(1);
                     }
-                    KeyCode::Down | KeyCode::Char('j') => {
+                    KeyCode::Down => {
                         scroll_offset = scroll_offset.saturating_add(1);
                     }
                     KeyCode::PageUp => {
@@ -224,6 +215,7 @@ where
                                 Ok(MultiTurnStreamItem::StreamAssistantItem(
                                     StreamedAssistantContent::Text(text),
                                 )) => {
+                                    thinking_idx = None;
                                     let idx = match assistant_idx {
                                         Some(i) => i,
                                         None => {
@@ -302,6 +294,7 @@ where
                                     let idx = cards.len() - 1;
                                     pending_tool_cards.insert(internal_call_id, idx);
                                     active_tool_card_idx = Some(idx);
+                                    thinking_idx = None;
                                     auto_follow = true;
                                     draw_ui(
                                         &mut terminal_guard.terminal,
@@ -316,7 +309,8 @@ where
                                     tool_result,
                                     internal_call_id,
                                 })) => {
-                                    let formatted_result = format_tool_result_content(&tool_result.content);
+                                    let formatted_result =
+                                        format_tool_result_content(&tool_result.content);
                                     if let Some(idx) = pending_tool_cards.remove(&internal_call_id) {
                                         if let Some(card) = cards.get_mut(idx) {
                                             card.tool_response = Some(format!(
@@ -427,276 +421,4 @@ where
     }
 
     Ok(())
-}
-
-fn format_tool_result_content(content: &rig::OneOrMany<ToolResultContent>) -> String {
-    let rendered: Vec<String> = content
-        .iter()
-        .map(|item| match item {
-            ToolResultContent::Text(text) => text.text.clone(),
-            ToolResultContent::Image(_) => "[image]".to_string(),
-        })
-        .collect();
-
-    if rendered.is_empty() {
-        "(empty)".to_string()
-    } else {
-        sanitize_for_tui(&rendered.join("\n"))
-    }
-}
-
-fn draw_ui(
-    terminal: &mut ratatui::Terminal<CrosstermBackend<io::Stdout>>,
-    cards: &[ChatCard],
-    input: &str,
-    status: &str,
-    scroll_offset: &mut u16,
-    auto_follow: bool,
-) -> anyhow::Result<()> {
-    terminal
-        .draw(|frame| {
-            let chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .margin(1)
-                .constraints([Constraint::Min(1), Constraint::Length(5), Constraint::Length(1)])
-                .split(frame.area());
-
-            let history_text = render_cards_text(cards);
-            let max_scroll = compute_max_scroll(&history_text.to_string(), chunks[0].width, chunks[0].height);
-            if auto_follow {
-                *scroll_offset = max_scroll;
-            } else {
-                *scroll_offset = (*scroll_offset).min(max_scroll);
-            }
-
-            let history = Paragraph::new(history_text)
-                .wrap(Wrap { trim: false })
-                .scroll((*scroll_offset, 0))
-                .block(
-                    Block::default()
-                        .title(format!("会话（滚动 {}/{}）", *scroll_offset, max_scroll))
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(Color::Cyan)),
-                );
-            frame.render_widget(history, chunks[0]);
-
-            let input_box = Paragraph::new(Text::from(input))
-                .wrap(Wrap { trim: false })
-                .block(
-                    Block::default()
-                        .title("输入（Enter 发送，Esc 退出）")
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(Color::Green)),
-                );
-            frame.render_widget(input_box, chunks[1]);
-
-            let status_bar = Paragraph::new(Text::from(status)).block(Block::default());
-            frame.render_widget(status_bar, chunks[2]);
-        })
-        .context("failed to draw terminal ui")?;
-    Ok(())
-}
-
-fn render_cards_text<'a>(cards: &'a [ChatCard]) -> Text<'a> {
-    let mut lines: Vec<Line<'a>> = Vec::new();
-
-    for (idx, card) in cards.iter().enumerate() {
-        let label = match card.card_type {
-            CardType::Thinking => "THINKING",
-            CardType::Tool => "TOOL",
-            CardType::Text => "TEXT",
-        };
-        lines.push(Line::raw(format!("╭─ {} · {}", label, card.title)));
-
-        match card.card_type {
-            CardType::Text => {
-                let md = markdown_to_text(&card.content);
-                if md.lines.is_empty() {
-                    lines.push(Line::raw("│ "));
-                } else {
-                    for mut line in md.lines {
-                        line.spans.insert(0, "│ ".into());
-                        lines.push(line);
-                    }
-                }
-            }
-            CardType::Thinking => {
-                if card.content.is_empty() {
-                    lines.push(Line::raw("│ "));
-                } else {
-                    for line in card.content.lines() {
-                        lines.push(Line::raw(format!("│ {}", line)));
-                    }
-                }
-            }
-            CardType::Tool => {
-                lines.push(Line::raw(format!(
-                    "│ tool: {}",
-                    card.tool_name.as_deref().unwrap_or("unknown")
-                )));
-                lines.push(Line::raw(format!(
-                    "│ 状态: {}",
-                    if card.tool_response.is_some() {
-                        "已完成"
-                    } else {
-                        "执行中"
-                    }
-                )));
-                lines.push(Line::raw(format!(
-                    "│ 详情: {} (按 Ctrl+E 展开/收起)",
-                    if card.expanded { "已展开" } else { "已折叠" }
-                )));
-
-                if card.expanded {
-                    lines.push(Line::raw("│ "));
-                    lines.push(Line::raw("│ [request]"));
-                    let request = sanitize_for_tui(&card.content);
-                    for line in request.lines() {
-                        lines.push(Line::raw(format!("│ {}", line)));
-                    }
-                    if let Some(response) = &card.tool_response {
-                        lines.push(Line::raw("│ "));
-                        lines.push(Line::raw("│ [response]"));
-                        let response = sanitize_for_tui(response);
-                        for line in response.lines() {
-                            lines.push(Line::raw(format!("│ {}", line)));
-                        }
-                    }
-                }
-            }
-        }
-
-        lines.push(Line::raw("╰────────────────"));
-        if idx + 1 < cards.len() {
-            lines.push(Line::raw(""));
-        }
-    }
-
-    Text::from(lines)
-}
-
-fn compute_max_scroll(history_text: &str, width: u16, height: u16) -> u16 {
-    let inner_width = width.saturating_sub(2).max(1) as usize;
-    let mut line_count: usize = 0;
-
-    for raw_line in history_text.split('\n') {
-        if raw_line.is_empty() {
-            line_count += 1;
-            continue;
-        }
-        let chars = raw_line.chars().count();
-        let wrapped = chars.div_ceil(inner_width).max(1);
-        line_count += wrapped;
-    }
-
-    let visible = height.saturating_sub(2) as usize;
-    let overflow = line_count.saturating_sub(visible);
-    overflow.min(u16::MAX as usize) as u16
-}
-
-fn sanitize_for_tui(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let chars: Vec<char> = input.chars().collect();
-    let mut i = 0usize;
-
-    while i < chars.len() {
-        let c = chars[i];
-        if c == '\u{1b}' {
-            i += 1;
-            if i < chars.len() && chars[i] == '[' {
-                i += 1;
-                while i < chars.len() {
-                    let ch = chars[i];
-                    if ('@'..='~').contains(&ch) {
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-                continue;
-            }
-            continue;
-        }
-
-        match c {
-            '\r' => out.push('\n'),
-            '\n' | '\t' => out.push(c),
-            ch if ch.is_control() => {}
-            _ => out.push(c),
-        }
-        i += 1;
-    }
-
-    out
-}
-
-#[derive(Clone, Copy)]
-enum CardType {
-    Thinking,
-    Tool,
-    Text,
-}
-
-struct ChatCard {
-    card_type: CardType,
-    title: String,
-    content: String,
-    tool_name: Option<String>,
-    tool_response: Option<String>,
-    expanded: bool,
-}
-
-impl ChatCard {
-    fn new(card_type: CardType, title: impl Into<String>, content: impl Into<String>) -> Self {
-        Self {
-            card_type,
-            title: title.into(),
-            content: content.into(),
-            tool_name: None,
-            tool_response: None,
-            expanded: false,
-        }
-    }
-
-    fn new_tool(
-        tool_name: String,
-        tool_call_id: Option<String>,
-        tool_internal_id: String,
-        request_args: String,
-    ) -> Self {
-        Self {
-            card_type: CardType::Tool,
-            title: "Tool".to_string(),
-            content: format!(
-                "name: {}\ncall_id: {:?}\ninternal_id: {}\nargs:\n{}",
-                tool_name, tool_call_id, tool_internal_id, request_args
-            ),
-            tool_name: Some(tool_name),
-            tool_response: None,
-            expanded: false,
-        }
-    }
-}
-
-struct TerminalGuard {
-    terminal: ratatui::Terminal<CrosstermBackend<io::Stdout>>,
-}
-
-impl TerminalGuard {
-    fn new() -> anyhow::Result<Self> {
-        enable_raw_mode().context("failed to enable raw mode")?;
-        let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen).context("failed to enter alternate screen")?;
-        let backend = CrosstermBackend::new(stdout);
-        let terminal = ratatui::Terminal::new(backend).context("failed to init terminal ui")?;
-        Ok(Self { terminal })
-    }
-}
-
-impl Drop for TerminalGuard {
-    fn drop(&mut self) {
-        let _ = disable_raw_mode();
-        let _ = execute!(self.terminal.backend_mut(), LeaveAlternateScreen);
-        let _ = self.terminal.show_cursor();
-    }
 }
